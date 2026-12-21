@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Kamera Nişancısı</title>
+<meta name="claude:search" content="Telefon kamerası üzerinde oynanan basit bir VR nişan oyunu. Silahla hedefleri vurursun, nişan alır ve şarjör değiştirirsin. AR atış oyunu.">
+<style>
+*{box-sizing:border-box;margin:0;user-select:none;-webkit-user-select:none;touch-action:none}
+html,body{height:100%;overflow:hidden;background:#101820;color:#fff;font:700 16px system-ui,sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+.bar{position:fixed;left:0;right:0;display:flex;justify-content:space-between;align-items:center;gap:8px;padding:12px;pointer-events:none;text-shadow:0 1px 3px #000}
+#top{top:env(safe-area-inset-top,0px)}
+#bot{bottom:env(safe-area-inset-bottom,0px)}
+button{pointer-events:auto;border:2px solid #fff;border-radius:40px;background:#0008;color:#fff;font:inherit;padding:10px 14px}
+#fire{width:92px;height:92px;border-radius:50%;background:#e8590c}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:16px;padding:24px;background:#101820;text-align:center}
+#start[hidden]{display:none}
+h1{font-size:32px}
+p{font-weight:400;max-width:34ch;line-height:1.5}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="bar" id="top"><span id="hud"></span><button id="vr">VR modu</button></div>
+<div class="bar" id="bot"><button id="aim">Nişan al</button><button id="fire">Ateş</button><button id="rel">Şarjör</button></div>
+<div id="start">
+  <h1>Kamera Nişancısı</h1>
+  <p>Telefonu çevirerek turuncu hedefleri bul, nişan al ve vur. Süre 60 saniye.</p>
+  <button id="go">Kameraya izin ver</button>
+  <button id="skip" hidden>Kamerasız oyna</button>
+  <p id="msg">Gerçek arka kamerayı kullanır. Kamera izni için oyunu HTTPS bağlantısıyla Chrome’da aç; dosya önizlemesi veya file:// adresi kamerayı desteklemeyebilir. Düğmeye basınca çıkan izin penceresinde “İzin ver”i seç.</p>
+</div>
+<script>
+const $=id=>document.getElementById(id), c=$('c'), g=c.getContext('2d'), video=document.createElement('video');
+video.playsInline=true; video.setAttribute('playsinline',''); video.muted=true; video.autoplay=true;
+// Kamera ve hareket izinleri doğrudan tarayıcı API'leriyle istenir.
+let yaw=0,pitch=0,base=null,sensor=false,playing=false,zoom=false,vr=false;
+let ammo=8,reloading=0,score=0,end=0,flash=0,targets=[],audio;
+
+function beep(f,d,type='square'){
+  if(!audio)return;
+  const o=audio.createOscillator(),v=audio.createGain();
+  o.type=type;o.frequency.value=f;v.gain.setValueAtTime(.2,audio.currentTime);
+  v.gain.exponentialRampToValueAtTime(.001,audio.currentTime+d);
+  o.connect(v).connect(audio.destination);o.start();o.stop(audio.currentTime+d);
+}
+function onOrient(e){
+  if(e.alpha==null)return;
+  const r=Math.PI/180,a=e.alpha*r,b=e.beta*r,m=e.gamma*r;
+  const x=-Math.sin(m),y=Math.cos(m)*Math.sin(b),z=-Math.cos(m)*Math.cos(b);
+  const X=x*Math.cos(a)-y*Math.sin(a),Y=x*Math.sin(a)+y*Math.cos(a);
+  const ny=Math.atan2(X,Y),np=Math.asin(Math.max(-1,Math.min(1,z)));
+  if(!base)base={y:ny-yaw,p:np-pitch};
+  sensor=true;yaw=ny-base.y;pitch=np-base.p;
+}
+function spawn(){return{y:yaw+(Math.random()-.5)*2.2,p:(Math.random()-.5)*.7,s:(Math.random()-.5)*.006}}
+
+$('go').onclick=async()=>{
+  try{audio=audio||new (window.AudioContext||window.webkitAudioContext)(); await audio.resume()}catch(e){}
+  try{
+    if(typeof DeviceOrientationEvent!=='undefined' &&
+       typeof DeviceOrientationEvent.requestPermission==='function'){
+      const motionPermission=await DeviceOrientationEvent.requestPermission();
+      if(motionPermission==='granted') addEventListener('deviceorientation',onOrient);
+    }else{
+      addEventListener('deviceorientation',onOrient);
+    }
+  }catch(e){addEventListener('deviceorientation',onOrient);}
+
+  if(video.srcObject){begin();return}
+  try{
+    if(!window.isSecureContext){
+      throw new Error('Güvenli bağlantı yok. Oyunu HTTPS adresinden Chrome’da açmalısın; file:// ve uygulama içi önizleme kamerayı açamaz.');
+    }
+    if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+      throw new Error('Tarayıcı kamera API’sini sunmuyor. Oyunu güncel Chrome’da HTTPS üzerinden aç.');
+    }
+    let stream;
+    try{
+      stream=await navigator.mediaDevices.getUserMedia({
+        audio:false,
+        video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}
+      });
+    }catch(firstError){
+      stream=await navigator.mediaDevices.getUserMedia({audio:false,video:true});
+    }
+    video.srcObject=stream;
+    await video.play();
+    $('go').textContent='Oyna';
+    $('skip').hidden=true;
+    $('msg').textContent='Kamera açıldı. Oynamaya hazırsın.';
+  }catch(e){
+    if(video.srcObject){
+      video.srcObject.getTracks().forEach(track=>track.stop());
+      video.srcObject=null;
+    }
+    $('skip').hidden=false;
+    $('go').textContent='Tekrar dene';
+    const reason=e && e.name ? e.name : 'Kamera hatası';
+    const detail=e && e.message ? e.message : 'Tarayıcı kamera izni vermedi.';
+    $('msg').textContent='Kamera açılamadı ('+reason+'): '+detail+
+      ' Chrome’da site ayarlarından Kamera > İzin ver seçeneğini kontrol et. Kamera başka bir uygulama tarafından kullanılıyorsa kapat.';
+  }
+};
+$('skip').onclick=()=>{addEventListener('deviceorientation',onOrient);begin()};
+function begin(){
+  score=0;ammo=8;reloading=0;base=null;yaw=pitch=0;
+  targets=[0,1,2,3].map(spawn);targets[0].y=0;targets[0].p=0;
+  end=Date.now()+60000;playing=true;$('start').hidden=true;
+};
+function reload(){
+  if(!playing||reloading||ammo===8)return;
+  reloading=Date.now()+1300;beep(200,.15);setTimeout(()=>beep(320,.1),900);
+}
+function fire(){
+  if(!playing||reloading)return;
+  if(!ammo){beep(900,.04);return}
+  ammo--;flash=6;beep(110,.18,'sawtooth');navigator.vibrate?.(40);
+  const f=focal();
+  const i=targets.findIndex(t=>{const q=project(t,f);return q&&Math.hypot(q.x,q.y)<q.r});
+  if(i>=0){score++;targets[i]=spawn();beep(700,.2,'triangle')}
+}
+$('fire').onpointerdown=fire;
+$('rel').onpointerdown=reload;
+$('aim').onpointerdown=()=>{zoom=!zoom;$('aim').textContent=zoom?'Nişanı bırak':'Nişan al'};
+$('vr').onpointerdown=()=>{vr=!vr;$('vr').textContent=vr?'Tek ekran':'VR modu'};
+let drag=null;
+c.onpointerdown=e=>drag=[e.clientX,e.clientY];
+c.onpointerup=c.onpointercancel=()=>drag=null;
+c.onpointermove=e=>{
+  if(!drag)return;
+  const dy=(e.clientX-drag[0])/300,dp=(e.clientY-drag[1])/300;
+  drag=[e.clientX,e.clientY];
+  if(base){base.y+=dy;base.p-=dp}
+  yaw-=dy;pitch+=dp;
+};
+function focal(){return Math.max(innerWidth/(vr?2:1),innerHeight)*.8*(zoom?1.8:1)}
+function project(t,f){
+  const d=Math.atan2(Math.sin(t.y-yaw),Math.cos(t.y-yaw)),dp=t.p-pitch;
+  if(Math.abs(d)>1.2||Math.abs(dp)>1.2)return null;
+  return{x:Math.tan(d)*f,y:-Math.tan(dp)*f,r:.08*f};
+}
+function circle(x,y,r,col){g.fillStyle=col;g.beginPath();g.arc(x,y,r,0,7);g.fill()}
+function view(x0,w,h){
+  g.save();g.beginPath();g.rect(x0,0,w,h);g.clip();
+  const cx=x0+w/2,cy=h/2,f=focal(),z=zoom?1.8:1;
+  g.fillStyle='#1d3040';g.fillRect(x0,0,w,h);
+  if(video.videoWidth){
+    const s=Math.max(w/video.videoWidth,h/video.videoHeight)*z,vw=video.videoWidth*s,vh=video.videoHeight*s;
+    g.drawImage(video,cx-vw/2,cy-vh/2,vw,vh);
+  }
+  let near=null;
+  for(const t of targets){
+    const q=project(t,f);
+    const d=Math.atan2(Math.sin(t.y-yaw),Math.cos(t.y-yaw));
+    if(!near||Math.abs(d)<Math.abs(near))near=d;
+    if(q)[1,.66,.33].forEach((k,i)=>circle(cx+q.x,cy+q.y,q.r*k,i===1?'#fff':'#e8590c'));
+  }
+  g.fillStyle='#fff';
+  if(near!==null&&Math.abs(near)>.5){g.font='bold 40px sans-serif';g.textAlign='center';g.fillText(near>0?'▶':'◀',cx+(near>0?1:-1)*w*.38,cy)}
+  g.strokeStyle='#4ef08a';g.lineWidth=2;g.beginPath();
+  for(const[a,b]of[[1,0],[-1,0],[0,1],[0,-1]]){g.moveTo(cx+a*6,cy+b*6);g.lineTo(cx+a*20,cy+b*20)}
+  g.stroke();
+  // silah
+  const u=Math.min(w,h)/10,kick=flash*3,drop=reloading?u*2:0;
+  g.translate(zoom?cx:x0+w*.7,h-u*2+kick+drop);
+  if(!zoom)g.rotate(-.35);
+  g.fillStyle='#22262b';g.fillRect(-u*.45,-u*1.8,u*.9,u*3);
+  g.fillStyle='#3b424a';g.fillRect(-u*.2,-u*2.5,u*.4,u*.8);
+  g.fillStyle='#6b4a32';g.fillRect(-u*.4,u*.9,u*.8,u*3);
+  if(flash)circle(0,-u*2.8,u*.6,'#ffd43b');
+  g.restore();
+}
+function loop(){
+  const dpr=Math.min(devicePixelRatio||1,2),W=innerWidth,H=innerHeight;
+  if(c.width!==Math.round(W*dpr)||c.height!==Math.round(H*dpr)){c.width=Math.round(W*dpr);c.height=Math.round(H*dpr)}
+  g.setTransform(dpr,0,0,dpr,0,0);
+  if(playing){
+    targets.forEach(t=>t.y+=t.s);
+    if(reloading&&Date.now()>reloading){ammo=8;reloading=0}
+    const left=Math.ceil((end-Date.now())/1000);
+    $('hud').textContent=`Puan ${score}  Mermi ${reloading?'…':ammo+'/8'}  Süre ${Math.max(0,left)}`;
+    if(left<=0){playing=false;$('start').hidden=false;$('go').textContent='Tekrar oyna';$('msg').textContent='Süre doldu. Puanın: '+score}
+  }
+  if(vr){view(0,W/2,H);view(W/2,W/2,H)}else view(0,W,H);
+  if(flash)flash--;
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
